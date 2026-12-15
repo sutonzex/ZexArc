@@ -1,12 +1,12 @@
 //! 状态栏：条目统计 + 右侧偏好控件。
 
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke};
-use zex_app::{EncodingSetting, LanguageSetting, Settings, ThemeSetting, ViewMode};
+use zex_app::{EncodingSetting, LanguageSetting, Settings, ViewMode};
 use zex_core::Entry;
 
 use crate::i18n::{t, Key};
 use crate::theme::{palette, Palette};
-use crate::ui::context_menu::show_context_menu;
+use crate::ui::context_menu::show_menu_for;
 use crate::ui::icons;
 
 use super::format_bytes;
@@ -127,11 +127,7 @@ pub fn show_status_bar(
                     egui::Label::new(RichText::new(label).size(11.5).color(p.text2))
                         .sense(Sense::click()),
                 );
-                if response.clicked() && archive_open {
-                    let position = ui
-                        .ctx()
-                        .pointer_latest_pos()
-                        .unwrap_or_else(|| ui.max_rect().right_top());
+                if archive_open {
                     let items = [
                         ("自动", 0),
                         ("UTF-8", 1),
@@ -140,7 +136,7 @@ pub fn show_status_bar(
                         ("Shift-JIS", 4),
                         ("CP437", 5),
                     ];
-                    if let Some(index) = show_context_menu(ui.ctx(), position, &items) {
+                    if let Some(index) = show_menu_for(&response, &items) {
                         outcome.reopen_encoding = Some(encoding_setting(index));
                     }
                 }
@@ -157,42 +153,9 @@ pub fn show_status_bar(
                 }
                 response.on_hover_text(t(settings.language, Key::Settings));
 
-                segment(ui, p.border, |ui| {
-                    if segment_button(ui, &p, "中文", settings.language == LanguageSetting::ZhCn)
-                    {
-                        settings.language = LanguageSetting::ZhCn;
-                        outcome.changed = true;
-                    }
-                    if segment_button(ui, &p, "EN", settings.language == LanguageSetting::En) {
-                        settings.language = LanguageSetting::En;
-                        outcome.changed = true;
-                    }
-                });
-
-                segment(ui, p.border, |ui| {
-                    if segment_button(ui, &p, "自动", settings.theme == ThemeSetting::System) {
-                        settings.theme = ThemeSetting::System;
-                        outcome.changed = true;
-                    }
-                    if segment_button(ui, &p, "浅", settings.theme == ThemeSetting::Light) {
-                        settings.theme = ThemeSetting::Light;
-                        outcome.changed = true;
-                    }
-                    if segment_button(ui, &p, "深", settings.theme == ThemeSetting::Dark) {
-                        settings.theme = ThemeSetting::Dark;
-                        outcome.changed = true;
-                    }
-                });
-
-                segment(ui, p.border, |ui| {
-                    if segment_button(
-                        ui,
-                        &p,
-                        t(settings.language, Key::ViewTree),
-                        *view_mode == ViewMode::Tree,
-                    ) {
-                        *view_mode = ViewMode::Tree;
-                    }
+                segment(ui, &p, |ui| {
+                    // right_to_left 父布局会把子项从右往左排，这里先加「列表」，
+                    // 视觉上得到与设置页一致的「树 列表」。
                     if segment_button(
                         ui,
                         &p,
@@ -200,6 +163,14 @@ pub fn show_status_bar(
                         *view_mode == ViewMode::Browser,
                     ) {
                         *view_mode = ViewMode::Browser;
+                    }
+                    if segment_button(
+                        ui,
+                        &p,
+                        t(settings.language, Key::ViewTree),
+                        *view_mode == ViewMode::Tree,
+                    ) {
+                        *view_mode = ViewMode::Tree;
                     }
                 });
             });
@@ -233,47 +204,51 @@ fn encoding_setting(index: usize) -> EncodingSetting {
     }
 }
 
-/// 固定 22px 高的 segment 按钮，保证整条状态栏的中线一致。
+/// 固定 22px 高的分段按钮；选中项用白色滑块，与设置页的选项组一致。
 fn segment_button(ui: &mut egui::Ui, p: &Palette, label: &str, selected: bool) -> bool {
     let base = if selected {
-        p.accent_soft
+        p.panel
     } else {
         Color32::TRANSPARENT
     };
-    let hover = if selected { p.accent_soft } else { p.hover };
+    let hover = if selected { p.panel } else { p.hover };
     let text = RichText::new(label)
         .size(11.5)
-        .color(if selected { p.accent } else { p.text2 });
+        .color(if selected { p.text } else { p.text2 });
 
     ui.scope(|ui| {
         let visuals = ui.visuals_mut();
         visuals.widgets.inactive.weak_bg_fill = base;
         visuals.widgets.inactive.bg_fill = base;
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         visuals.widgets.hovered.weak_bg_fill = hover;
         visuals.widgets.hovered.bg_fill = hover;
-        visuals.widgets.active.weak_bg_fill = p.accent_soft;
-        visuals.widgets.active.bg_fill = p.accent_soft;
+        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        visuals.widgets.active.weak_bg_fill = hover;
+        visuals.widgets.active.bg_fill = hover;
+        visuals.widgets.active.bg_stroke = Stroke::NONE;
 
         ui.add(
             egui::Button::new(text)
                 .frame(true)
                 .min_size(egui::vec2(0.0, 22.0))
-                .corner_radius(4),
+                .corner_radius(5),
         )
         .clicked()
     })
     .inner
 }
 
-/// 原 UI 的 `.zx-segment` 外观。
-fn segment(ui: &mut egui::Ui, border: Color32, contents: impl FnOnce(&mut egui::Ui)) {
+/// 设置页选项组的紧凑版：灰色底槽 + 白色选中滑块。
+fn segment(ui: &mut egui::Ui, p: &Palette, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::default()
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(5)
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(7)
         .inner_margin(egui::Margin::symmetric(2, 1))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 1.0);
             ui.horizontal(contents);
         });
 }
@@ -295,6 +270,60 @@ mod tests {
             is_dir: false,
             encrypted: false,
         }
+    }
+
+    #[test]
+    fn encoding_label_opens_a_menu_that_survives_a_frame() {
+        let entries = vec![entry("a.txt")];
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let mut view_mode = ViewMode::Browser;
+        let mut render = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("status")
+                    .exact_size(36.0)
+                    .show(ui, |ui| {
+                        let _ = show_status_bar(
+                            ui,
+                            &entries,
+                            EncodingStatus::default(),
+                            true,
+                            &mut view_mode,
+                            &mut settings,
+                        );
+                    });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        render(vec![]);
+
+        // 编码标签在状态栏最右侧；从右往左扫描，找到能打开菜单的位置。
+        let mut opened = false;
+        for x in (700..=795).rev() {
+            let pos = egui::pos2(x as f32, 382.0);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            render(vec![Event::PointerMoved(pos), button(true), button(false)]);
+            if egui::Popup::is_any_open(&ctx) {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "点击编码标签应打开菜单");
+
+        // 下一帧不再点击：菜单必须仍打开，说明 label 的 id 跨帧稳定。
+        render(vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "菜单应跨帧保持打开");
     }
 
     #[test]
