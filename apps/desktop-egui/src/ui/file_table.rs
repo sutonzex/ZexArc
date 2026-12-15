@@ -106,6 +106,9 @@ fn display_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// 单元格右侧边距：右边四列的文字右对齐，边距留大一些才不贴着列分隔线。
+const TRAILING_MARGIN: i8 = 12;
+
 /// 画出文件表；返回被双击的条目。
 pub fn show_file_table(
     ui: &mut egui::Ui,
@@ -118,8 +121,6 @@ pub fn show_file_table(
     let has_parent = !current_dir.is_empty();
     let row_count = entries.len() + usize::from(has_parent);
     let mut activated = None;
-    let fixed_columns = 560.0;
-    let name_width = (ui.available_width() - fixed_columns).max(180.0);
     let sep_counter = std::cell::Cell::new(0);
     let mut drag_rows: Vec<(String, egui::Rect)> = Vec::new();
 
@@ -128,16 +129,20 @@ pub fn show_file_table(
         let visuals = ui.visuals_mut();
         visuals.table.column_stroke = egui::Stroke::NONE;
         visuals.table.resize_stroke = Some(egui::Stroke::new(1.0, Color32::TRANSPARENT));
+        visuals.table.cell_margin.right = TRAILING_MARGIN;
 
+        // 名称列拿走其余四列之外的所有宽度，表格因此撑满内容区。
         TableBuilder::new(ui)
             .resizable(true)
             .striped(false)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(name_width).at_least(180.0).clip(true))
-            .column(Column::auto().at_least(84.0))
-            .column(Column::auto().at_least(84.0))
-            .column(Column::auto().at_least(104.0))
-            .column(Column::auto().at_least(116.0))
+            .column(Column::remainder().at_least(180.0).clip(true))
+            // 右边四列按内容自适应。初始建议宽度必须等于各自的下限：表格给名称列
+            // 分配「剩余宽度」时只看初始建议值、不看下限，两者不一致会让表格超出内容区。
+            .column(Column::auto_with_initial_suggestion(84.0).at_least(84.0))
+            .column(Column::auto_with_initial_suggestion(84.0).at_least(84.0))
+            .column(Column::auto_with_initial_suggestion(104.0).at_least(104.0))
+            .column(Column::auto_with_initial_suggestion(116.0).at_least(116.0))
             .header(28.0, |mut header| {
                 header.col(|ui| {
                     ui.add_space(26.0);
@@ -276,12 +281,11 @@ fn draw_header_separator(ui: &mut egui::Ui, counter: &std::cell::Cell<usize>, bo
     if index >= 4 {
         return;
     }
+    // 线画在单元格右侧边距之外，表头文字与线之间才留得住空白。
     let rect = ui.max_rect();
+    let x = rect.right() + f32::from(ui.visuals().table.cell_margin.right);
     ui.painter().line_segment(
-        [
-            egui::pos2(rect.right(), rect.top()),
-            egui::pos2(rect.right(), rect.bottom()),
-        ],
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
         egui::Stroke::new(1.0, border),
     );
 }
@@ -365,6 +369,95 @@ mod tests {
             mtime_kind: MtimeKind::Unix,
             is_dir,
             encrypted: false,
+        }
+    }
+
+    /// 主界面内容区的宽度。
+    const WIDTH: f32 = 1000.0;
+
+    /// 画几帧文件表（自动列宽要几帧才稳定），返回表头文字和表头里竖直分隔线的横坐标。
+    fn render_header(entries: &[Entry]) -> (Vec<(String, egui::Rect)>, Vec<f32>) {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx, zex_app::ThemeSetting::Light);
+        let mut selected = None;
+        let mut frame = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH, 640.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let _ = show_file_table(ui, entries, "", &mut selected);
+            })
+        };
+        for _ in 0..2 {
+            frame().drop_without_applying_deltas();
+        }
+        let output = frame();
+
+        let mut texts = Vec::new();
+        let mut lines = Vec::new();
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Text(text) if text.pos.y < 28.0 => texts.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && points[0].y < 28.0 =>
+                {
+                    lines.push(points[0].x);
+                }
+                _ => {}
+            }
+        }
+        output.drop_without_applying_deltas();
+        (texts, lines)
+    }
+
+    fn header_text(texts: &[(String, egui::Rect)], name: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text == name)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("表头里应有「{name}」"))
+    }
+
+    /// 文件表占满内容区的宽度：右侧不留空白，也不超出。
+    #[test]
+    fn table_fills_the_available_width() {
+        let entries = vec![entry("说明.txt", false), entry("官网改版-设计稿", true)];
+        let (texts, _) = render_header(&entries);
+        let last = header_text(&texts, "修改时间");
+        // 最后一列右对齐，它的右边缘到内容区右缘只剩一个单元格边距。
+        assert!(
+            (WIDTH - 16.0..=WIDTH).contains(&last.right()),
+            "「修改时间」表头右边缘在 {}，内容区右缘在 {WIDTH}",
+            last.right()
+        );
+    }
+
+    /// 数字列的表头文字和右侧的列分隔线之间留有空白，不贴线。
+    #[test]
+    fn header_labels_keep_clear_of_the_column_separators() {
+        let entries = vec![entry("说明.txt", false), entry("官网改版-设计稿", true)];
+        let (texts, lines) = render_header(&entries);
+        for name in ["大小", "压缩后", "压缩率"] {
+            let label = header_text(&texts, name);
+            // 取文字右侧最近的一条线。
+            let line = lines
+                .iter()
+                .copied()
+                .filter(|x| *x > label.center().x)
+                .fold(f32::INFINITY, f32::min);
+            let gap = line - label.right();
+            assert!(
+                gap >= 8.0,
+                "「{name}」表头右边缘在 {}，右侧分隔线在 {line}，只隔 {gap}",
+                label.right()
+            );
         }
     }
 
