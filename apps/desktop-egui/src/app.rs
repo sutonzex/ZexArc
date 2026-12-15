@@ -36,7 +36,7 @@ use crate::ui::dialogs::{
 };
 use crate::ui::file_table::{parent_dir, show_file_table, TableActivation};
 use crate::ui::format_bytes;
-use crate::ui::header::{show_header, HeaderAction, HeaderState};
+use crate::ui::header::{show_header, HeaderAction, HeaderState, HEADER_HEIGHT};
 use crate::ui::progress::{
     append_error_log, should_confirm_close, show_create_progress, show_progress,
     CreateProgressAction, CreateUiState, ExtractUiState, ProgressAction,
@@ -1747,7 +1747,7 @@ impl ZexApp {
 
         let mut header_action = HeaderAction::None;
         egui::Panel::top("zx-header")
-            .exact_size(52.0)
+            .exact_size(HEADER_HEIGHT)
             .frame(
                 egui::Frame::default()
                     .fill(p.panel)
