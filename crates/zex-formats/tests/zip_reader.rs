@@ -94,6 +94,69 @@ fn gbk_names_are_decoded() {
     assert_eq!(r.entries().unwrap()[0].path.as_str(), "会议记录.docx");
 }
 
+/// 用 `zip` crate 的 writer 构造 ZIP：非 ASCII 名字会被写成 UTF-8 并置位 EFS
+/// 标志，是现代工具（Java、Go、Node、Windows 资源管理器）的常见写法。
+fn make_utf8_flagged_zip(names: &[&str]) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for name in names {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(b"x").unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn listed_names(reader: &mut ZipReader) -> Vec<String> {
+    reader
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.path.as_str().to_owned())
+        .collect()
+}
+
+/// 带 EFS 标志的条目按标志解码。只含 2 字节 UTF-8 序列的名字（`résumé`）与
+/// GBK 常用字同形，单凭字节分不出来，必须靠标志。
+#[test]
+fn utf8_names_with_an_efs_flag_are_decoded_as_utf8() {
+    let names = ["résumé.docx", "日本語ファイル.txt", "readme.txt"];
+    let f = write_temp(&make_utf8_flagged_zip(&names));
+    let mut r = ZipReader::open(f.path()).unwrap();
+    assert_eq!(r.detected_encoding(), Encoding::Utf8);
+    assert_eq!(listed_names(&mut r), names);
+}
+
+/// 单个 GBK 常用字的字节恰好是合法 UTF-8（「图」= `CD BC` = `ͼ`）：没有标志
+/// 时不能因此判成 UTF-8。
+#[test]
+fn gbk_names_that_are_accidentally_valid_utf8_are_still_gbk() {
+    let names = ["图1.png", "通知.txt"];
+    let encoded: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| encoding_rs::GBK.encode(name).0.into_owned())
+        .collect();
+    assert!(
+        encoded.iter().all(|raw| std::str::from_utf8(raw).is_ok()),
+        "夹具必须恰好是合法 UTF-8"
+    );
+    let entries: Vec<(&[u8], &[u8])> = encoded
+        .iter()
+        .map(|raw| (raw.as_slice(), b"x".as_slice()))
+        .collect();
+
+    let f = write_temp(&make_zip(&entries));
+    let mut r = ZipReader::open(f.path()).unwrap();
+    assert_eq!(r.detected_encoding(), Encoding::Gbk);
+    assert_eq!(listed_names(&mut r), names);
+
+    let data = r
+        .read_entry_bytes(&ArcPath::parse("图1.png").unwrap())
+        .unwrap();
+    assert_eq!(data, b"x");
+}
+
 #[test]
 fn traversal_entry_is_rejected() {
     let bytes = make_zip(&[(b"../evil.txt", b"x")]);

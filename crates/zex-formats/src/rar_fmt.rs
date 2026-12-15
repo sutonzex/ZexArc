@@ -384,24 +384,24 @@ fn archive_changed() -> ArchiveError {
 
 /// 解析整个归档文件名使用的编码。
 ///
-/// [`EncodingHint::Fixed`] 覆盖时直接采用指定编码；未覆盖时 RAR5 的原始
-/// 名称是 UTF-8，`guess_encoding` 会直接返回 UTF-8。RAR4 旧式单字节名称
-/// 使用原始 header 字节参与探测，与 ZIP / TAR 的做法一致。
+/// [`EncodingHint::Fixed`] 覆盖时直接采用指定编码；未覆盖时只有 RAR4 旧式
+/// 单字节名称的原始 header 字节参与探测，与 ZIP / TAR 的做法一致。RAR5
+/// 名称按规范是 UTF-8、RAR4 Unicode 名称已由引擎解码，都不参与；归档里
+/// 没有旧式名称时探测结果恒为 UTF-8。
 fn detect_encoding(members: &[MemberInfo], hint: EncodingHint) -> Encoding {
-    let names: Vec<Vec<u8>> = members.iter().map(encoding_sample).collect();
-    hint.resolve(&names, false).0
+    let names: Vec<Vec<u8>> = members.iter().filter_map(encoding_sample).collect();
+    hint.resolve(&names).0
 }
 
 /// 选取参与编码探测的原始名称字节。
 ///
-/// 只有“非 UTF-8 且不含 NUL”的原始字节才视为 RAR4 旧式单字节名称。RAR4
-/// 的 Unicode 名称以 NUL 分隔 ASCII 前缀与压缩 Unicode 数据，不能按单字节
-/// 代码页猜测；这类名称使用引擎已经解码好的 `raw_name`。
-fn encoding_sample(member: &MemberInfo) -> Vec<u8> {
-    match member.raw_name_bytes.as_deref() {
-        Some(raw) if is_legacy_name_bytes(raw) => raw.to_vec(),
-        _ => member.raw_name.as_bytes().to_vec(),
-    }
+/// 只有“非 UTF-8 且不含 NUL”的原始字节才视为 RAR4 旧式单字节名称，返回它们
+/// 参与探测。RAR4 的 Unicode 名称以 NUL 分隔 ASCII 前缀与压缩 Unicode 数据，
+/// 不能按单字节代码页猜测；RAR5 名称已是 UTF-8——这两类直接使用引擎给出
+/// 的 `raw_name`，不参与探测，返回 `None`。
+fn encoding_sample(member: &MemberInfo) -> Option<Vec<u8>> {
+    let raw = member.raw_name_bytes.as_deref()?;
+    is_legacy_name_bytes(raw).then(|| raw.to_vec())
 }
 
 /// 判断原始名称字节是否属于 RAR4 旧式单字节编码。
@@ -630,7 +630,7 @@ mod tests {
     fn decodes_legacy_rar4_gbk_name_bytes() {
         let raw = encoding_rs::GBK.encode("会议记录.txt").0.into_owned();
         assert!(std::str::from_utf8(&raw).is_err(), "fixture must be GBK");
-        let (encoding, _) = zex_core::encoding::guess_encoding(std::slice::from_ref(&raw), false);
+        let (encoding, _) = zex_core::encoding::guess_encoding(std::slice::from_ref(&raw));
         assert_eq!(encoding, Encoding::Gbk);
 
         // 引擎按 UTF-8 解码旧式名称时会得到空串。

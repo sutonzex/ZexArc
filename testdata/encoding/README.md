@@ -7,7 +7,7 @@
 | 文件 | 格式 | 名字节 | 说明 |
 |---|---|---|---|
 | `gbk-names.zip` | ZIP（存储） | 原始 GBK 字节 | 无 EFS 标志，自动探测识别为 GBK |
-| `gbk-flagged.zip` | ZIP（存储） | 原始 GBK 字节 | EFS（UTF-8）标志误置，自动探测被骗成 UTF-8，只有手动覆盖能修复 |
+| `gbk-flagged.zip` | ZIP（存储） | 原始 GBK 字节 | EFS（UTF-8）标志误置；标志与字节矛盾时以字节为准，自动探测识别为 GBK |
 | `gbk-names.tar` | TAR (GNU) | 原始 GBK 字节 | 自动探测识别为 GBK |
 | `gbk-names.tar.gz` | gzip 压缩的 TAR | 内层 TAR 同上 | |
 | `gbk-names.7z` | 7z | GBK 字节逐码位提升的乱码（UTF-16） | 7z 名称恒为 Unicode，`Fixed` 覆盖按单字节重解读还原 |

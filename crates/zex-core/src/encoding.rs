@@ -1,8 +1,12 @@
 //! 文件名编码探测与解码。
 //!
-//! ZIP 文件名以原始字节存储：现代归档通常写入 UTF-8（并设置 EFS 标志），旧式
-//! 归档则可能使用本地代码页（GBK、Big5、Shift_JIS、CP437）。[`guess_encoding`]
-//! 用确定性打分在候选编码间选择，[`decode_name`] 把原始字节还原为字符串。
+//! ZIP / TAR / RAR4 的文件名以原始字节存储：现代归档通常写入 UTF-8（ZIP 还会
+//! 置位 EFS 标志），旧式归档则可能使用本地代码页（GBK、Big5、Shift_JIS、CP437）。
+//! [`guess_encoding`] 只凭原始字节按码位证据在候选编码间选择，[`decode_name`]
+//! 把原始字节还原为字符串；带 EFS 标志的 ZIP 条目由读取器直接按 UTF-8 处理，
+//! 不进入探测。
+
+use std::cmp::Ordering;
 
 use encoding_rs::Encoding as RsEncoding;
 
@@ -23,8 +27,9 @@ pub enum Encoding {
 
 /// 文件名编码的覆盖提示：自动探测或强制指定。
 ///
-/// 各读取器在 `open` 时解析一批原始文件名，[`EncodingHint::resolve`] 决定
-/// 该批名称使用的编码：[`EncodingHint::Auto`] 保持现有探测逻辑，
+/// 各读取器在 `open` 时解析一批**没有可靠 UTF-8 标志**的原始文件名（ZIP 中
+/// 带 EFS 标志且字节确实是合法 UTF-8 的条目不参与），[`EncodingHint::resolve`]
+/// 决定该批名称使用的编码：[`EncodingHint::Auto`] 按 [`guess_encoding`] 探测，
 /// [`EncodingHint::Fixed`] 直接采用调用方指定的编码（用户手动覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncodingHint {
@@ -40,10 +45,19 @@ impl EncodingHint {
     ///
     /// [`EncodingHint::Auto`] 未覆盖时走 [`guess_encoding`]；
     /// [`EncodingHint::Fixed`] 覆盖时直接采用（置信度固定 `1.0`）。
-    pub fn resolve(&self, names: &[Vec<u8>], utf8_flag: bool) -> (Encoding, f32) {
+    pub fn resolve(&self, names: &[Vec<u8>]) -> (Encoding, f32) {
         match self {
-            Self::Auto => guess_encoding(names, utf8_flag),
+            Self::Auto => guess_encoding(names),
             Self::Fixed(encoding) => (*encoding, 1.0),
+        }
+    }
+
+    /// 本来就是 Unicode、没有原始字节可探测的名称（7z、单文件压缩流）所报
+    /// 的编码：未覆盖即 [`Encoding::Utf8`]，覆盖即覆盖值。
+    pub fn or_utf8(self) -> Encoding {
+        match self {
+            Self::Auto => Encoding::Utf8,
+            Self::Fixed(encoding) => encoding,
         }
     }
 
@@ -164,75 +178,271 @@ pub fn decode_name(raw: &[u8], enc: Encoding) -> String {
     }
 }
 
-/// 对单个名字按指定编码解码并累计得分与字符数。
-///
-/// CJK 统一表意文字、日文假名、韩文音节各 `+1.0`；`U+FFFD` 每个 `-5.0`；
-/// 除制表符外的控制字符每个 `-2.0`；其余字符不计分。
-fn score_name(raw: &[u8], enc: Encoding) -> (f32, usize) {
-    let text = decode_name(raw, enc);
-    let mut points = 0.0f32;
-    let mut chars = 0usize;
-
-    for ch in text.chars() {
-        chars += 1;
-        let code = ch as u32;
-        if (0x4E00..=0x9FFF).contains(&code)
-            || (0x3040..=0x30FF).contains(&code)
-            || (0xAC00..=0xD7AF).contains(&code)
-        {
-            points += 1.0;
-        } else if ch == '\u{FFFD}' {
-            points -= 5.0;
-        } else if code < 0x20 && ch != '\t' {
-            points -= 2.0;
-        }
-    }
-
-    (points, chars)
+/// 一个码位在该编码下能提供的证据等级。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// 落在本编码的常用字区。
+    Common,
+    /// 落在本编码的次常用字区或符号区。
+    Minor,
+    /// 其余码位：扩展区汉字、私用区、半角片假名等，不构成证据。
+    None,
 }
 
-/// 推测一批文件名的编码，并给出 `0.0..=1.0` 的置信度。
+/// 一个码位矩形：首字节区间 × 次字节区间，含端点。
+struct Block {
+    lead: (u8, u8),
+    trail: (u8, u8),
+}
+
+const fn block(lead: (u8, u8), trail: (u8, u8)) -> Block {
+    Block { lead, trail }
+}
+
+impl Block {
+    fn contains(&self, lead: u8, trail: u8) -> bool {
+        (self.lead.0..=self.lead.1).contains(&lead)
+            && (self.trail.0..=self.trail.1).contains(&trail)
+    }
+}
+
+/// 常用字区：GB2312 一级汉字；Big5 常用汉字；Shift_JIS 的平假名、片假名与
+/// JIS 第 1 水准汉字。
+const GBK_COMMON: [Block; 1] = [block((0xB0, 0xD7), (0xA1, 0xFE))];
+const BIG5_COMMON: [Block; 2] = [
+    block((0xA4, 0xC5), (0x40, 0xFE)),
+    block((0xC6, 0xC6), (0x40, 0x7E)),
+];
+const SHIFT_JIS_COMMON: [Block; 3] = [
+    block((0x82, 0x82), (0x9F, 0xF1)), // 平假名
+    block((0x83, 0x83), (0x40, 0x96)), // 片假名
+    block((0x88, 0x98), (0x40, 0xFC)), // JIS 第 1 水准汉字
+];
+
+/// 次常用字区与符号区：GB2312 二级汉字与 `A1`–`A9` 行的符号 / 拼音字母 /
+/// 注音；Big5 的 `A1`–`A3` 行符号、`C6`–`C7` 行假名与 `C940` 起的次常用
+/// 汉字；Shift_JIS 的全角符号 / 全角 ASCII 与 JIS 第 2 水准汉字。
+const GBK_MINOR: [Block; 2] = [
+    block((0xA1, 0xA9), (0xA1, 0xFE)),
+    block((0xD8, 0xF7), (0xA1, 0xFE)),
+];
+const BIG5_MINOR: [Block; 3] = [
+    block((0xA1, 0xA3), (0x40, 0xFE)),
+    block((0xC6, 0xC7), (0xA1, 0xFE)),
+    block((0xC9, 0xF9), (0x40, 0xFE)),
+];
+const SHIFT_JIS_MINOR: [Block; 3] = [
+    block((0x81, 0x87), (0x40, 0xFC)),
+    block((0x99, 0x9F), (0x40, 0xFC)),
+    block((0xE0, 0xEA), (0x40, 0xFC)),
+];
+
+/// 各编码的（常用字区，次常用字区与符号区）。CP437 每个字节独立成字，
+/// 没有码位结构可查，返回 `None`。
 ///
-/// 规则是确定性的：`utf8_flag` 为真、或所有名字都是合法 UTF-8 时直接返回
-/// [`Encoding::Utf8`]；否则在 `GBK`、`Big5`、`Shift_JIS`、`CP437` 中按字符
-/// 类别打分，取最高分（同分按 `GBK > CP437 > Big5 > Shift_JIS`），最高分不高于
-/// `0.0` 时回退到 [`Encoding::Cp437`]。
-pub fn guess_encoding(names: &[Vec<u8>], utf8_flag: bool) -> (Encoding, f32) {
-    if utf8_flag {
-        return (Encoding::Utf8, 1.0);
+/// 判断依据是**码位**而不是解出的字符：Big5 的 `0x81`–`0xA0` 行重复映射了
+/// 一批常用字，按字符判断会让这些码位冒充常用字区。
+fn blocks(enc: Encoding) -> Option<(&'static [Block], &'static [Block])> {
+    match enc {
+        Encoding::Gbk => Some((&GBK_COMMON, &GBK_MINOR)),
+        Encoding::Big5 => Some((&BIG5_COMMON, &BIG5_MINOR)),
+        Encoding::ShiftJis => Some((&SHIFT_JIS_COMMON, &SHIFT_JIS_MINOR)),
+        Encoding::Utf8 | Encoding::Cp437 => None,
     }
+}
 
-    if names.iter().all(|name| std::str::from_utf8(name).is_ok()) {
-        return (Encoding::Utf8, 1.0);
+/// 一个码位按「落在哪个区」得到的证据等级。
+fn tier_of(enc: Encoding, lead: u8, trail: u8) -> Tier {
+    let Some((common, minor)) = blocks(enc) else {
+        return Tier::None;
+    };
+    if common.iter().any(|block| block.contains(lead, trail)) {
+        Tier::Common
+    } else if minor.iter().any(|block| block.contains(lead, trail)) {
+        Tier::Minor
+    } else {
+        Tier::None
     }
+}
 
-    let mut best: Option<(Encoding, f32)> = None;
-    for candidate in CANDIDATES {
-        let mut points = 0.0f32;
-        let mut chars = 0usize;
-        for name in names {
-            let (name_points, name_chars) = score_name(name, candidate);
-            points += name_points;
-            chars += name_chars;
-        }
+/// 各编码双字节码位的**首字节**区间。
+fn lead_ranges(enc: Encoding) -> &'static [(u8, u8)] {
+    match enc {
+        Encoding::Gbk | Encoding::Big5 => &[(0x81, 0xFE)],
+        Encoding::ShiftJis => &[(0x81, 0x9F), (0xE0, 0xFC)],
+        Encoding::Utf8 | Encoding::Cp437 => &[],
+    }
+}
 
-        let score = if chars == 0 {
-            0.0
+/// 各编码双字节码位的**次字节**区间。
+fn trail_ranges(enc: Encoding) -> &'static [(u8, u8)] {
+    match enc {
+        Encoding::Gbk => &[(0x40, 0x7E), (0x80, 0xFE)],
+        Encoding::Big5 => &[(0x40, 0x7E), (0xA1, 0xFE)],
+        Encoding::ShiftJis => &[(0x40, 0x7E), (0x80, 0xFC)],
+        Encoding::Utf8 | Encoding::Cp437 => &[],
+    }
+}
+
+/// 字节是否落在任一区间内（含端点）。
+fn within(ranges: &[(u8, u8)], byte: u8) -> bool {
+    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&byte))
+}
+
+/// `(lead, trail)` 在该编码下是否构成一个双字节码位。
+fn is_pair(enc: Encoding, lead: u8, trail: u8) -> bool {
+    within(lead_ranges(enc), lead) && within(trail_ranges(enc), trail)
+}
+
+/// 按该编码的双字节结构切分原始字节，把每个码位交给 `on_pair`。
+///
+/// ASCII 与 Shift_JIS 的半角片假名（`0xA1`–`0xDF` 单字节）不产生码位；前导
+/// 字节后面没有合法次字节时按单字节前进，与 `encoding_rs` 的错误恢复大体
+/// 一致。GBK 的 4 字节 GB18030 序列整体跳过：它映射到的字符不在任何证据区。
+fn walk_pairs(raw: &[u8], enc: Encoding, mut on_pair: impl FnMut(u8, u8)) {
+    let mut index = 0;
+    while index + 1 < raw.len() {
+        let (lead, trail) = (raw[index], raw[index + 1]);
+        let is_gbk_four_byte_prefix =
+            enc == Encoding::Gbk && (0x81..=0xFE).contains(&lead) && (0x30..=0x39).contains(&trail);
+        let wide_follows = matches!(raw.get(index + 2), Some(&b) if (0x81..=0xFE).contains(&b))
+            && matches!(raw.get(index + 3), Some(&b) if (0x30..=0x39).contains(&b));
+
+        if is_gbk_four_byte_prefix && wide_follows {
+            index += 4;
+        } else if is_pair(enc, lead, trail) {
+            on_pair(lead, trail);
+            index += 2;
         } else {
-            (points / chars as f32).clamp(0.0, 1.0)
-        };
+            index += 1;
+        }
+    }
+}
 
-        let should_replace = match best {
-            None => true,
-            Some((_, best_score)) => score > best_score,
-        };
-        if should_replace {
-            best = Some((candidate, score));
+/// 一批名字在候选编码下的证据计数。
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Evidence {
+    common: u32,
+    minor: u32,
+    /// 解码失败（`U+FFFD`）的个数。
+    bad: u32,
+    /// 非 ASCII 控制字符的个数。
+    control: u32,
+    /// 非 ASCII 字符总数（含解码失败），是归一化的分母。
+    non_ascii: u32,
+}
+
+impl Evidence {
+    /// 加权总分，放大 10 倍记为整数：常用字 `+10`、次常用字与符号 `+3`、
+    /// 解码失败 `-50`、控制字符 `-20`。全程整数运算，同分判定不受浮点
+    /// 误差影响。
+    fn points(self) -> i64 {
+        i64::from(self.common) * 10 + i64::from(self.minor) * 3
+            - i64::from(self.bad) * 50
+            - i64::from(self.control) * 20
+    }
+
+    /// 按非 ASCII 字符数归一化后比较两份证据：`Greater` 表示 `self` 更有
+    /// 说服力。
+    fn cmp_by_average(self, other: Evidence) -> Ordering {
+        (self.points() * i64::from(other.non_ascii))
+            .cmp(&(other.points() * i64::from(self.non_ascii)))
+    }
+
+    /// 归一化到 `0.0..=1.0` 的置信度。
+    fn confidence(self) -> f32 {
+        if self.non_ascii == 0 {
+            return 0.0;
+        }
+        (self.points() as f32 / (10.0 * self.non_ascii as f32)).clamp(0.0, 1.0)
+    }
+}
+
+/// 统计一批名字在候选编码下的证据。
+fn gather(names: &[Vec<u8>], enc: Encoding) -> Evidence {
+    // CP437 覆盖全部 256 个字节，永远解得出来，也没有「本编码常用字」可数。
+    if blocks(enc).is_none() {
+        return Evidence::default();
+    }
+
+    let mut evidence = Evidence::default();
+    for name in names {
+        // 解码失败与控制字符按实际解码结果统计，与显示出来的字符一致。
+        for ch in decode_name(name, enc).chars() {
+            if ch.is_ascii() {
+                continue;
+            }
+            evidence.non_ascii += 1;
+            if ch == '\u{FFFD}' {
+                evidence.bad += 1;
+            } else if ch.is_control() {
+                evidence.control += 1;
+            }
+        }
+        walk_pairs(name, enc, |lead, trail| match tier_of(enc, lead, trail) {
+            Tier::Common => evidence.common += 1,
+            Tier::Minor => evidence.minor += 1,
+            Tier::None => {}
+        });
+    }
+    evidence
+}
+
+/// 推测一批**没有可靠 UTF-8 标志**的文件名的编码，并给出 `0.0..=1.0` 的
+/// 置信度。
+///
+/// 规则是确定性的，只看原始字节：
+///
+/// 1. 全部是 ASCII，或全部是合法 UTF-8 且含 3 字节以上的序列（CJK、emoji
+///    等）：[`Encoding::Utf8`]，置信度 `1.0`。双字节编码的常规字符凑不出合法
+///    的宽序列，这是 UTF-8 的确凿证据。
+/// 2. 其余情况在 `GBK`、`Big5`、`Shift_JIS`、`CP437` 之间按**码位证据**打分：
+///    按该编码切分出的码位落在本编码的常用字区记 `+1.0`，落在次常用字区或
+///    符号区记 `+0.3`，解码失败（`U+FFFD`）记 `-5.0`，非 ASCII 控制字符记
+///    `-2.0`；总分按非 ASCII 字符数归一化。取最高分，同分按
+///    `GBK > CP437 > Big5 > Shift_JIS`。GBK、Big5、Shift_JIS 互解几乎都能得到
+///    汉字，只有「是不是**本编码的**常用字」才分得开。
+/// 3. 没有任何候选拿得出证据时：字节本身是合法 UTF-8 就按 [`Encoding::Utf8`]
+///    报告（置信度 `0.0`），否则回退 [`Encoding::Cp437`]。
+///
+/// # 合法 UTF-8 不等于 UTF-8
+///
+/// 只含 2 字节序列的合法 UTF-8 与 GBK 常用字同形：GB2312 一级常用字里有 682
+/// 个字的字节恰好是合法 UTF-8（「图」= `CD BC` = `ͼ`，「一」= `C2 BB` = `»`）。
+/// 这类字节无法区分，按第 2 步交给码位证据裁决。代价是：没有 EFS 标志、且
+/// 非 ASCII 字符只有拉丁 / 希腊 / 西里尔字母的 UTF-8 名字，可能被解成本地
+/// 编码的汉字；整词都落在 GBK 一级字区的短繁体词，也会因同分判给 GBK。
+pub fn guess_encoding(names: &[Vec<u8>]) -> (Encoding, f32) {
+    if names.iter().all(|name| name.is_ascii()) {
+        return (Encoding::Utf8, 1.0);
+    }
+
+    let utf8 = names
+        .iter()
+        .map(|name| std::str::from_utf8(name).ok())
+        .collect::<Option<Vec<_>>>();
+    if utf8.as_ref().is_some_and(|texts| {
+        texts
+            .iter()
+            .any(|text| text.chars().any(|ch| ch.len_utf8() >= 3))
+    }) {
+        return (Encoding::Utf8, 1.0);
+    }
+
+    let mut best: Option<(Encoding, Evidence)> = None;
+    for candidate in CANDIDATES {
+        let evidence = gather(names, candidate);
+        if best
+            .as_ref()
+            .is_none_or(|(_, best)| evidence.cmp_by_average(*best) == Ordering::Greater)
+        {
+            best = Some((candidate, evidence));
         }
     }
 
     match best {
-        Some((encoding, score)) if score > 0.0 => (encoding, score),
+        Some((encoding, evidence)) if evidence.points() > 0 => (encoding, evidence.confidence()),
+        _ if utf8.is_some() => (Encoding::Utf8, 0.0),
         _ => (Encoding::Cp437, 0.0),
     }
 }
@@ -245,16 +455,19 @@ mod tests {
         encoding_rs::GBK.encode(s).0.into_owned()
     }
 
-    #[test]
-    fn utf8_flag_wins_even_with_cjk() {
-        let names = vec!["中文.txt".as_bytes().to_vec()];
-        assert_eq!(guess_encoding(&names, true).0, Encoding::Utf8);
+    fn big5(s: &str) -> Vec<u8> {
+        encoding_rs::BIG5.encode(s).0.into_owned()
+    }
+
+    fn shift_jis(s: &str) -> Vec<u8> {
+        encoding_rs::SHIFT_JIS.encode(s).0.into_owned()
     }
 
     #[test]
     fn pure_ascii_is_utf8() {
         let names = vec![b"readme.txt".to_vec()];
-        assert_eq!(guess_encoding(&names, false).0, Encoding::Utf8);
+        assert_eq!(guess_encoding(&names), (Encoding::Utf8, 1.0));
+        assert_eq!(guess_encoding(&[]), (Encoding::Utf8, 1.0));
     }
 
     #[test]
@@ -264,7 +477,7 @@ mod tests {
             gbk("报价单_终版.xlsx"),
             gbk("设计稿/首页.png"),
         ];
-        assert_eq!(guess_encoding(&names, false).0, Encoding::Gbk);
+        assert_eq!(guess_encoding(&names).0, Encoding::Gbk);
     }
 
     #[test]
@@ -286,22 +499,91 @@ mod tests {
     #[test]
     fn invalid_utf8_without_hint_falls_back_and_never_panics() {
         let names = vec![vec![0xFF, 0xFE, 0x00]];
-        let (enc, _) = guess_encoding(&names, false);
+        let (enc, _) = guess_encoding(&names);
         let _ = decode_name(&names[0], enc);
+    }
+
+    /// GB2312 一级常用字里有 682 个字的字节恰好是合法 UTF-8（「图」= `CD BC`
+    /// = `ͼ`，「一」= `C2 BB` = `»`）。只凭「全部是合法 UTF-8」判定，会把
+    /// 「图1.png」这类单字名解成乱码或不可见字符。
+    #[test]
+    fn gbk_names_that_happen_to_be_valid_utf8_are_not_mistaken_for_utf8() {
+        let cases = ["图1.png", "猫.jpg", "一.txt", "通知.txt", "学习.pdf"];
+        for name in cases {
+            let names = vec![gbk(name)];
+            assert!(
+                std::str::from_utf8(&names[0]).is_ok(),
+                "{name}: 夹具必须是恰好合法的 UTF-8"
+            );
+            assert_eq!(guess_encoding(&names).0, Encoding::Gbk, "{name}");
+        }
+    }
+
+    /// 含 3 字节以上序列（CJK、emoji）的 UTF-8 名字是确凿的 UTF-8 证据。
+    #[test]
+    fn utf8_names_with_wide_sequences_are_detected() {
+        let names = vec![
+            "会议记录.docx".as_bytes().to_vec(),
+            "🎉.png".as_bytes().to_vec(),
+        ];
+        assert_eq!(guess_encoding(&names), (Encoding::Utf8, 1.0));
+    }
+
+    /// 只含 2 字节序列、且任何本地编码都给不出证据的合法 UTF-8（如 `Ǝ`），
+    /// 仍按 UTF-8 报告，但没有把握。
+    #[test]
+    fn narrow_utf8_without_local_evidence_stays_utf8_with_low_confidence() {
+        let names = vec![b"\xC6\x8E.txt".to_vec()];
+        assert_eq!(guess_encoding(&names), (Encoding::Utf8, 0.0));
+    }
+
+    /// 非 ASCII 字节只有全角符号时解不出任何汉字，旧规则让全部候选得 0 分并
+    /// 回退 CP437，把 `●` 显示成 `í±`；符号应按「本编码符号区」判给 GBK。
+    #[test]
+    fn symbol_only_gbk_names_prefer_gbk_over_cp437() {
+        let names = vec![
+            b"\xA1\xF1 Share/Apps/readme.txt".to_vec(),
+            gbk("【01】.mp4"),
+        ];
+        assert_eq!(guess_encoding(&names).0, Encoding::Gbk);
+    }
+
+    /// 全角标点与汉字混排：标点记作 GBK 的弱证据，不影响汉字的判定。
+    #[test]
+    fn fullwidth_punctuation_counts_as_gbk_evidence() {
+        let names = vec![gbk("第01讲：绪论.mp4"), gbk("（重要）请先阅读.txt")];
+        let (encoding, confidence) = guess_encoding(&names);
+        assert_eq!(encoding, Encoding::Gbk);
+        assert!(confidence > 0.5, "置信度 {confidence}");
+    }
+
+    /// 繁体 Big5 名字：GBK 也能把这些字节解成汉字，旧规则只数汉字个数，
+    /// 同分时 GBK 胜出，繁体包因此显示成简体乱码。
+    #[test]
+    fn big5_names_are_not_mistaken_for_gbk() {
+        let names = vec![big5("發票.pdf"), big5("訂單.csv")];
+        assert_eq!(guess_encoding(&names).0, Encoding::Big5);
+    }
+
+    /// 日文 Shift_JIS 名字：GBK 能把第 1 水准汉字全部解成汉字，同分时 GBK
+    /// 胜出，日文包永远显示成中文乱码。
+    #[test]
+    fn shift_jis_names_are_not_mistaken_for_gbk() {
+        let names = vec![shift_jis("会議記録.docx"), shift_jis("ひらがな.txt")];
+        assert_eq!(guess_encoding(&names).0, Encoding::ShiftJis);
+    }
+
+    /// 哪个候选都给不出证据的非 UTF-8 字节仍回退 CP437。
+    #[test]
+    fn undecodable_bytes_still_fall_back_to_cp437() {
+        let names = vec![vec![0x82, 0x2E, b't', b'x', b't']];
+        assert_eq!(guess_encoding(&names), (Encoding::Cp437, 0.0));
     }
 
     #[test]
     fn auto_hint_resolves_like_guess_encoding() {
         let names = vec![gbk("会议记录.docx"), gbk("报价单_终版.xlsx")];
-        let utf8_flag = true;
-        assert_eq!(
-            EncodingHint::Auto.resolve(&names, utf8_flag),
-            guess_encoding(&names, utf8_flag)
-        );
-        assert_eq!(
-            EncodingHint::Auto.resolve(&names, false),
-            guess_encoding(&names, false)
-        );
+        assert_eq!(EncodingHint::Auto.resolve(&names), guess_encoding(&names));
     }
 
     #[test]
@@ -309,8 +591,18 @@ mod tests {
         // 名字全是 ASCII，探测会得到 UTF-8；覆盖必须赢。
         let names = vec![b"readme.txt".to_vec()];
         assert_eq!(
-            EncodingHint::Fixed(Encoding::Gbk).resolve(&names, true),
+            EncodingHint::Fixed(Encoding::Gbk).resolve(&names),
             (Encoding::Gbk, 1.0)
+        );
+    }
+
+    /// 没有原始字节可探测的名称：未覆盖报 UTF-8，覆盖报覆盖值。
+    #[test]
+    fn names_without_raw_bytes_report_utf8_unless_overridden() {
+        assert_eq!(EncodingHint::Auto.or_utf8(), Encoding::Utf8);
+        assert_eq!(
+            EncodingHint::Fixed(Encoding::Big5).or_utf8(),
+            Encoding::Big5
         );
     }
 

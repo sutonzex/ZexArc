@@ -6,10 +6,9 @@
 //! 的块）不会构建解码器。因此解压代价只与目标块的前缀有关，而不是整个归档
 //! （头部解析仍需扫描一次元数据）。
 //!
-//! 7z 文件名一律以 UTF-16 存储，库返回的 `String` 已经完成解码，因此
-//! [`guess_encoding`](zex_core::encoding::guess_encoding) 看到的始终是合法
-//! UTF-8，[`SevenZReader::detected_encoding`]
-//! 固定返回 [`Encoding::Utf8`]。
+//! 7z 文件名一律以 UTF-16 存储，库返回的 `String` 已经完成解码，没有可探测
+//! 的原始字节，因此 [`SevenZReader::detected_encoding`] 在未覆盖时固定返回
+//! [`Encoding::Utf8`]。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -185,12 +184,10 @@ impl SevenZReader {
             }
         }
 
-        let mut names = Vec::with_capacity(metadata.files.len());
         let mut files = Vec::with_capacity(metadata.files.len());
         let mut index = HashMap::with_capacity(metadata.files.len());
         for (position, file) in metadata.files.iter().enumerate() {
             let name = encoding.redecode(file.name());
-            names.push(name.as_bytes().to_vec());
             let block = block_index(&metadata, position);
             let encrypted = is_encrypted(&metadata, block, file);
             let single_substream = block.is_some_and(|index| substreams.get(index) == Some(&1));
@@ -211,9 +208,9 @@ impl SevenZReader {
             });
         }
 
-        // 未覆盖时 7z 的名称来自 UTF-16，转换后必然是正确的 UTF-8；这里仍
-        // 走统一的解析入口，保持各格式的编码报告语义一致。覆盖时即覆盖值。
-        let name_encoding = encoding.resolve(&names, false).0;
+        // 未覆盖时 7z 的名称来自 UTF-16，必然已是正确的 Unicode：没有原始
+        // 字节可探测，恒为 UTF-8。覆盖时即覆盖值。
+        let name_encoding = encoding.or_utf8();
         Ok(Self {
             path: path.to_path_buf(),
             encoding: name_encoding,

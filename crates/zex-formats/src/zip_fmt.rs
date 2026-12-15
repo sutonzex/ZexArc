@@ -1,8 +1,10 @@
 //! ZIP 读取器。
 //!
 //! ZIP 文件名以原始字节存储，可能使用 UTF-8（置位 EFS 标志）或本地代码页。
-//! [`ZipReader::open`] 在打开时探测整批文件名的编码，[`ZipReader::entries`]
-//! 逐个解码并用 [`ArcPath`] 校验路径，任何跳逸路径都会使列表失败。
+//! 条目可以各用各的编码：EFS 标志可信的条目按 UTF-8 解码，其余条目在
+//! [`ZipReader::open`] 时由 [`guess_encoding`] 探测出统一的编码。
+//! [`ZipReader::entries`] 逐个解码并用 [`ArcPath`] 校验路径，任何跳逸路径都会
+//! 使列表失败。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,7 +14,7 @@ use std::path::Path;
 use zip::result::ZipError;
 use zip::{HasZipMetadata, ZipArchive};
 
-use zex_core::encoding::{decode_name, Encoding, EncodingHint};
+use zex_core::encoding::{decode_name, guess_encoding, Encoding, EncodingHint};
 use zex_core::error::{ArchiveError, ErrorKind};
 use zex_core::path::ArcPath;
 use zex_core::reader::{normalize_password, ArchiveReader};
@@ -55,7 +57,10 @@ impl CryptoState {
 /// 基于 `zip` crate 的 ZIP 读取器。
 pub struct ZipReader {
     archive: ZipArchive<File>,
+    /// 没有 EFS 标志（或标志不可信）的条目所用的编码。
     encoding: Encoding,
+    /// 打开时的编码覆盖；自动模式下带可信 EFS 标志的条目按 UTF-8 解码。
+    hint: EncodingHint,
     /// 解密密码；`None` 与空字符串都表示未提供。
     ///
     /// 只保存在内存中、只用于解密：不持久化、不写日志、不放进错误 detail。
@@ -105,13 +110,17 @@ impl ZipReader {
         Ok(Self {
             archive,
             encoding: name_encoding,
+            hint: encoding,
             password: normalize_password(password),
             index: HashMap::new(),
             index_built: false,
         })
     }
 
-    /// 返回打开时使用的文件名编码（覆盖时即覆盖值）。
+    /// 返回打开时解析出的文件名编码（覆盖时即覆盖值）。
+    ///
+    /// 未覆盖时返回的是**没有可信 EFS 标志的条目**所用的编码；全部条目都带
+    /// 可信标志的归档恒为 [`Encoding::Utf8`]。
     pub fn detected_encoding(&self) -> Encoding {
         self.encoding
     }
@@ -139,7 +148,9 @@ impl ZipReader {
         let mut index = HashMap::with_capacity(count);
         for position in 0..count {
             let file = self.archive.by_index_raw(position).map_err(zip_error)?;
-            let decoded = decode_name(file.name_raw(), self.encoding);
+            let raw = file.name_raw();
+            let flagged = file.get_metadata().is_utf8;
+            let decoded = decode_name(raw, entry_encoding(self.hint, self.encoding, raw, flagged));
             let encrypted = file.encrypted();
             if let Ok(path) = ArcPath::parse(&decoded) {
                 index.entry(path).or_insert((position, encrypted));
@@ -186,7 +197,9 @@ impl ArchiveReader for ZipReader {
         let mut index = HashMap::with_capacity(count);
         for position in 0..count {
             let file = self.archive.by_index_raw(position).map_err(zip_error)?;
-            let decoded = decode_name(file.name_raw(), self.encoding);
+            let raw = file.name_raw();
+            let flagged = file.get_metadata().is_utf8;
+            let decoded = decode_name(raw, entry_encoding(self.hint, self.encoding, raw, flagged));
             let path = ArcPath::parse(&decoded).map_err(|error| {
                 ArchiveError::new(ErrorKind::UnsafePath, format!("path rejected: {error:?}"))
                     .with_entry(String::from_utf8_lossy(file.name_raw()).into_owned())
@@ -282,26 +295,50 @@ impl ArchiveReader for ZipReader {
     }
 }
 
-/// 解析整批文件名使用的编码。
+/// 解析没有可信 EFS 标志的条目所用的编码。
 ///
-/// [`EncodingHint::Fixed`] 覆盖时直接采用指定编码；未覆盖时只要任一中央
-/// 目录条目置位了 EFS（UTF-8）标志，就把该提示传给
-/// [`guess_encoding`](zex_core::encoding::guess_encoding)；
-/// 否则让它仅凭原始字节作确定性判断。
+/// [`EncodingHint::Fixed`] 覆盖时直接采用指定编码。未覆盖时逐条目看 EFS
+/// 标志：标志可信的条目按 UTF-8 处理、不参与探测；其余条目（没置位，或
+/// 标志与字节矛盾）的原始字节交给 [`guess_encoding`]。一个归档可以同时有
+/// UTF-8 条目和本地代码页条目（不同工具分次写入），两类各按各的解码。
 fn detect_encoding(
     archive: &mut ZipArchive<File>,
     hint: EncodingHint,
 ) -> Result<Encoding, ArchiveError> {
+    if let EncodingHint::Fixed(encoding) = hint {
+        return Ok(encoding);
+    }
+
     let mut names = Vec::with_capacity(archive.len());
-    let mut any_utf8_flag = false;
     for index in 0..archive.len() {
         let file = archive
             .by_index_raw(index)
             .map_err(|err| ArchiveError::new(ErrorKind::Corrupt, err.to_string()))?;
-        names.push(file.name_raw().to_vec());
-        any_utf8_flag |= file.get_metadata().is_utf8;
+        let raw = file.name_raw();
+        if !utf8_flag_is_trusted(raw, file.get_metadata().is_utf8) {
+            names.push(raw.to_vec());
+        }
     }
-    Ok(hint.resolve(&names, any_utf8_flag).0)
+    Ok(guess_encoding(&names).0)
+}
+
+/// EFS（UTF-8）标志是否可信：标志置位，且名称字节确实是合法 UTF-8。
+///
+/// 有些写入者对本地代码页的名字也置位该标志；字节与标志矛盾时以字节为准。
+fn utf8_flag_is_trusted(raw: &[u8], flagged: bool) -> bool {
+    flagged && std::str::from_utf8(raw).is_ok()
+}
+
+/// 条目实际使用的文件名编码。
+///
+/// 自动模式下，EFS 标志可信的条目（标志置位且名称字节确实是合法 UTF-8）
+/// 按 UTF-8 解码：标志是写入者的显式声明，比字节启发式可靠；其余条目
+/// 统一使用打开时探测出的 `fallback`。覆盖模式下所有条目都用覆盖值。
+fn entry_encoding(hint: EncodingHint, fallback: Encoding, raw: &[u8], flagged: bool) -> Encoding {
+    match hint {
+        EncodingHint::Auto if utf8_flag_is_trusted(raw, flagged) => Encoding::Utf8,
+        _ => fallback,
+    }
 }
 
 fn io_error(error: std::io::Error) -> ArchiveError {

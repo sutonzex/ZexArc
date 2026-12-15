@@ -1,7 +1,7 @@
-//! 文件名编码手动覆盖（[`EncodingHint::Fixed`]）的端到端测试。
+//! 文件名编码手动覆盖（[`EncodingHint::Fixed`]）与自动探测的端到端测试。
 //!
 //! 夹具在 `testdata/encoding/`：每种格式一份「GBK 文件名」归档，另有一份
-//! EFS 标志误置的 ZIP（自动探测会被标志骗成 UTF-8，只有手动覆盖能修复）。
+//! EFS 标志误置的 ZIP（自动探测以字节为准，识别为 GBK；覆盖同样能修复）。
 //! 重建方式见 `testdata/encoding/README.md`：
 //! `cargo test -p zex-formats --test encoding_override -- --ignored regen_fixtures`
 
@@ -112,22 +112,116 @@ fn zip_gbk_names_decode_with_the_fixed_override() {
     assert_eq!(names, expected);
 }
 
-/// ZIP（EFS 标志误置 + 原始 GBK 名字节）：自动探测被标志骗成 UTF-8，
-/// 中文名是乱码；只有 `Fixed(Gbk)` 能解出正确名字。
+/// ZIP（EFS 标志误置 + 原始 GBK 名字节）：标志与字节矛盾时以字节为准，
+/// 自动探测识别为 GBK；手动覆盖解出同样的名字。
 #[test]
-fn zip_utf8_flag_mojibake_is_repaired_only_by_the_fixed_override() {
+fn zip_utf8_flag_that_contradicts_the_bytes_is_ignored() {
+    let expected = vec![README_ENTRY.to_owned(), CHINESE_ENTRY.to_owned()];
+
     let (encoding, names) = zip_names(
         &fixture("gbk-flagged.zip"),
         EncodingHint::Fixed(Encoding::Gbk),
     );
     assert_eq!(encoding, Encoding::Gbk);
-    assert_eq!(names[1], CHINESE_ENTRY);
+    assert_eq!(names, expected);
 
-    // Auto 保持现状：EFS 标志直接定为 UTF-8，中文名字节按有损 UTF-8 解码。
     let (encoding, names) = zip_names(&fixture("gbk-flagged.zip"), EncodingHint::Auto);
-    assert_eq!(encoding, Encoding::Utf8);
+    assert_eq!(encoding, Encoding::Gbk);
+    assert_eq!(names, expected);
+}
+
+const MIXED_UTF8_ENTRY: &str = "日本語ファイル.txt";
+
+/// 混装归档：GBK 条目（无标志）与 UTF-8 条目（EFS 标志）并存，不同工具分次
+/// 写入时会这样。
+fn mixed_zip() -> tempfile::NamedTempFile {
+    let bytes = build_zip(&[
+        ZipEntry {
+            name: README_ENTRY.as_bytes().to_vec(),
+            data: b"hello",
+            utf8_flag: false,
+        },
+        ZipEntry {
+            name: gbk_name(),
+            data: b"report",
+            utf8_flag: false,
+        },
+        ZipEntry {
+            name: MIXED_UTF8_ENTRY.as_bytes().to_vec(),
+            data: "にほんご".as_bytes(),
+            utf8_flag: true,
+        },
+    ]);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(file.path(), bytes).unwrap();
+    file
+}
+
+/// 只要有一条目置位 EFS 标志就把整批判成 UTF-8，混装归档里的 GBK 条目全是
+/// 乱码；两类条目必须各按各的解码。
+#[test]
+fn zip_mixed_utf8_and_gbk_entries_each_decode_correctly() {
+    let file = mixed_zip();
+
+    let (encoding, names) = zip_names(file.path(), EncodingHint::Auto);
+    assert_eq!(encoding, Encoding::Gbk);
+    assert_eq!(
+        names,
+        [
+            README_ENTRY.to_owned(),
+            CHINESE_ENTRY.to_owned(),
+            MIXED_UTF8_ENTRY.to_owned()
+        ]
+    );
+}
+
+/// 覆盖对混装归档的**全部**条目生效，带 EFS 标志的条目也不例外。
+#[test]
+fn the_fixed_override_applies_to_every_entry_of_a_mixed_archive() {
+    let file = mixed_zip();
+
+    let (_, auto_names) = zip_names(file.path(), EncodingHint::Auto);
+    let (encoding, names) = zip_names(file.path(), EncodingHint::Fixed(Encoding::Cp437));
+    assert_eq!(encoding, Encoding::Cp437);
     assert_eq!(names[0], README_ENTRY);
-    assert_ne!(names[1], CHINESE_ENTRY);
+    assert_ne!(names[1], auto_names[1]);
+    assert_ne!(names[2], auto_names[2]);
+}
+
+/// 混装归档解压落盘的文件名必须与列表一致：GBK 条目与 UTF-8 条目各按各的。
+#[test]
+fn extraction_of_a_mixed_archive_writes_the_same_names_as_the_listing() {
+    let file = mixed_zip();
+    let mut reader = ZipReader::open(file.path()).unwrap();
+    let entries = reader.entries().unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let options = ExtractOptions {
+        dest: dest.path().to_path_buf(),
+        conflict: ConflictPolicy::Overwrite,
+        password: None,
+        limits: Limits::default(),
+        preserve_mtime: false,
+        encoding: EncodingHint::Auto,
+    };
+    let mut extraction_reader = ZipReader::open(file.path()).unwrap();
+    let report = extract(
+        &mut extraction_reader,
+        &entries,
+        &options,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .unwrap();
+
+    assert_eq!(report.written, 3);
+    for name in [README_ENTRY, CHINESE_ENTRY, MIXED_UTF8_ENTRY] {
+        assert!(dest.path().join(name).is_file(), "{name}");
+    }
+    assert_eq!(
+        fs::read_to_string(dest.path().join(MIXED_UTF8_ENTRY)).unwrap(),
+        "にほんご"
+    );
 }
 
 /// TAR（原始 GBK 名字节）：覆盖解出正确名字，Auto 保持现状。
@@ -216,12 +310,12 @@ fn the_fixed_override_wins_over_the_guess() {
     }
 }
 
-/// 回归：不传覆盖（`Auto`）时每个夹具的 `detected_encoding()` 与现状一致。
+/// 回归：不传覆盖（`Auto`）时每个夹具的 `detected_encoding()`。
 #[test]
-fn detected_encoding_is_unchanged_when_no_override_is_passed() {
+fn detected_encoding_without_override() {
     let cases: [(NameProbe, &str, Encoding); 6] = [
         (zip_names, "gbk-names.zip", Encoding::Gbk),
-        (zip_names, "gbk-flagged.zip", Encoding::Utf8),
+        (zip_names, "gbk-flagged.zip", Encoding::Gbk),
         (tar_names, "gbk-names.tar", Encoding::Gbk),
         (compressed_names, "gbk-names.tar.gz", Encoding::Gbk),
         (sevenz_names, "gbk-names.7z", Encoding::Utf8),
@@ -234,8 +328,8 @@ fn detected_encoding_is_unchanged_when_no_override_is_passed() {
     }
 }
 
-/// 解压路径必须用与列表相同的覆盖：覆盖与探测不一致的夹具（EFS 误置的
-/// GBK 包）里，列表解出 `会议记录.docx`，解压落盘也必须是 `会议记录.docx`。
+/// 解压路径必须用与列表相同的覆盖：对标志误置的 GBK 包强制 `Fixed(Gbk)`，
+/// 列表解出 `会议记录.docx`，解压落盘也必须是 `会议记录.docx`。
 #[test]
 fn extraction_writes_the_same_names_as_the_listing_under_an_override() {
     let archive = fixture("gbk-flagged.zip");

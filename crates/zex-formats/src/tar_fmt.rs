@@ -406,7 +406,7 @@ fn detect_encoding(file: &mut File, hint: EncodingHint) -> Result<Encoding, Arch
         let entry = entry.map_err(tar_error)?;
         names.push(entry.path_bytes().into_owned());
     }
-    Ok(hint.resolve(&names, false).0)
+    Ok(hint.resolve(&names).0)
 }
 
 /// 底层 I/O 错误。

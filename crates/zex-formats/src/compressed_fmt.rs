@@ -200,9 +200,9 @@ impl CompressedReader {
             })
         } else {
             // 单文件模式的条目名来自宿主文件系统，没有归档内原始字节；覆盖
-            // 只做单字节重解读，编码报告与解析保持一致。
+            // 只做单字节重解读，未覆盖时没有可探测的字节，编码报告恒为 UTF-8。
             let name = encoding.redecode(&single_entry_name(path)?);
-            let name_encoding = encoding.resolve(&[name.as_bytes().to_vec()], false).0;
+            let name_encoding = encoding.or_utf8();
             let entry = Entry {
                 path: ArcPath::parse(&name).map_err(|error| {
                     ArchiveError::new(ErrorKind::UnsafePath, format!("path rejected: {error:?}"))
@@ -441,7 +441,7 @@ fn scan_tar(
         });
     }
 
-    let encoding = hint.resolve(&names, false).0;
+    let encoding = hint.resolve(&names).0;
     let mut entries = Vec::with_capacity(raw_entries.len());
     for raw in raw_entries {
         let decoded = decode_name(&raw.path, encoding);
