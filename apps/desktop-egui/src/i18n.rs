@@ -137,6 +137,9 @@ pub enum Key {
     DropExtractHint,
     DragTooLarge,
     DragExtractFailed,
+    EncodingLabel,
+    EncodingSourceAuto,
+    EncodingSourceManual,
 }
 
 /// 取文案。
@@ -281,6 +284,9 @@ fn zh(key: Key) -> &'static str {
         Key::DropExtractHint => "把条目拖到这里，解压到归档所在文件夹。",
         Key::DragTooLarge => "拖出内容超过 2 GB，请改用「解压到…」。",
         Key::DragExtractFailed => "拖出解压失败：",
+        Key::EncodingLabel => "编码",
+        Key::EncodingSourceAuto => "自动探测",
+        Key::EncodingSourceManual => "手动指定",
     }
 }
 
@@ -420,6 +426,9 @@ fn en(key: Key) -> &'static str {
         Key::DropExtractHint => "Drag an entry here to extract it next to the archive.",
         Key::DragTooLarge => "The dragged selection is larger than 2 GB; use Extract to… instead.",
         Key::DragExtractFailed => "Drag-out extraction failed: ",
+        Key::EncodingLabel => "Encoding",
+        Key::EncodingSourceAuto => "Auto-detected",
+        Key::EncodingSourceManual => "Manual",
     }
 }
 

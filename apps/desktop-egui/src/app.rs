@@ -42,7 +42,7 @@ use crate::ui::progress::{
     CreateProgressAction, CreateUiState, ExtractUiState, ProgressAction,
 };
 use crate::ui::settings::{show_settings, SettingsAction};
-use crate::ui::status_bar::show_status_bar;
+use crate::ui::status_bar::{show_status_bar, EncodingStatus};
 use crate::ui::tree::{build_tree, show_tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1713,7 +1713,10 @@ impl ZexApp {
                     show_status_bar(
                         ui,
                         entries,
-                        self.encoding_hint.as_deref(),
+                        EncodingStatus {
+                            requested: self.encoding_hint.as_deref(),
+                            used: self.listing.as_ref().map(|l| l.encoding.as_str()),
+                        },
                         self.listing.is_some(),
                         &mut self.view_mode,
                         &mut self.settings,

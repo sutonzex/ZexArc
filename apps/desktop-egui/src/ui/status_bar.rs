@@ -21,11 +21,20 @@ pub struct StatusOutcome {
     pub drop_entries: Option<Vec<String>>,
 }
 
+/// 状态栏编码标签的数据。
+#[derive(Clone, Copy, Default)]
+pub struct EncodingStatus<'a> {
+    /// 打开归档时请求的编码标识；`None` 表示交给自动探测。
+    pub requested: Option<&'a str>,
+    /// 后端**实际使用**的编码标识（探测结果或覆盖值）；归档还没列出时为 `None`。
+    pub used: Option<&'a str>,
+}
+
 /// 画出状态栏。
 pub fn show_status_bar(
     ui: &mut egui::Ui,
     entries: &[Entry],
-    encoding_hint: Option<&str>,
+    encoding: EncodingStatus<'_>,
     archive_open: bool,
     view_mode: &mut ViewMode,
     settings: &mut Settings,
@@ -92,17 +101,31 @@ pub fn show_status_bar(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = match encoding_hint {
-                    Some(slug) => slug.to_owned(),
-                    None => "auto".to_owned(),
+                let label = match encoding.used {
+                    // 显示后端实际使用的编码，并说明它是探测出来的还是手动指定的：
+                    // 设置里固定的编码会盖掉自动探测，只看「auto / gbk」分不出是哪一种。
+                    Some(used) => {
+                        let source = if encoding.requested.is_none() {
+                            Key::EncodingSourceAuto
+                        } else {
+                            Key::EncodingSourceManual
+                        };
+                        format!(
+                            "{}: {} · {}",
+                            t(settings.language, Key::EncodingLabel),
+                            encoding_name(settings.language, used),
+                            t(settings.language, source)
+                        )
+                    }
+                    None => format!(
+                        "{}: {}",
+                        t(settings.language, Key::EncodingLabel),
+                        encoding.requested.unwrap_or("auto")
+                    ),
                 };
                 let response = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("编码: {label}"))
-                            .size(11.5)
-                            .color(p.text2),
-                    )
-                    .sense(Sense::click()),
+                    egui::Label::new(RichText::new(label).size(11.5).color(p.text2))
+                        .sense(Sense::click()),
                 );
                 if response.clicked() && archive_open {
                     let position = ui
@@ -184,6 +207,19 @@ pub fn show_status_bar(
     );
 
     outcome
+}
+
+/// 编码标识（后端回报的 `"utf-8"`、`"gbk"`…）的显示名；不认识的标识原样显示。
+fn encoding_name(language: LanguageSetting, slug: &str) -> &str {
+    let key = match slug {
+        "utf-8" => Key::EncodingUtf8,
+        "gbk" => Key::EncodingGbk,
+        "big5" => Key::EncodingBig5,
+        "shift-jis" => Key::EncodingShiftJis,
+        "cp437" => Key::EncodingCp437,
+        _ => return slug,
+    };
+    t(language, key)
 }
 
 fn encoding_setting(index: usize) -> EncodingSetting {
@@ -282,7 +318,7 @@ mod tests {
                         dropped = show_status_bar(
                             ui,
                             &entries,
-                            None,
+                            EncodingStatus::default(),
                             true,
                             &mut view_mode,
                             &mut settings,
@@ -310,5 +346,108 @@ mod tests {
             }
         }
         panic!("status bar drop zone never received the payload");
+    }
+
+    /// 渲染一帧状态栏，返回其中画出的全部文字。
+    fn rendered_text(language: LanguageSetting, encoding: EncodingStatus<'_>) -> String {
+        let entries = vec![entry("a.txt")];
+        let ctx = egui::Context::default();
+        let mut settings = Settings {
+            language,
+            ..Settings::default()
+        };
+        let mut view_mode = ViewMode::Browser;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::Panel::bottom("status")
+                .exact_size(36.0)
+                .show(ui, |ui| {
+                    let _ = show_status_bar(
+                        ui,
+                        &entries,
+                        encoding,
+                        true,
+                        &mut view_mode,
+                        &mut settings,
+                    );
+                });
+        });
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        output.drop_without_applying_deltas();
+        text
+    }
+
+    /// 设置里固定的编码会盖掉自动探测，只显示「auto / gbk」分不出当前是不是
+    /// 探测出来的结果。标签必须显示后端**实际使用**的编码，并说明来源。
+    #[test]
+    fn encoding_label_reports_the_encoding_actually_used_and_its_origin() {
+        let detected = rendered_text(
+            LanguageSetting::ZhCn,
+            EncodingStatus {
+                requested: None,
+                used: Some("utf-8"),
+            },
+        );
+        assert!(detected.contains("编码: UTF-8 · 自动探测"), "{detected}");
+
+        let forced = rendered_text(
+            LanguageSetting::ZhCn,
+            EncodingStatus {
+                requested: Some("gbk"),
+                used: Some("gbk"),
+            },
+        );
+        assert!(forced.contains("编码: GBK · 手动指定"), "{forced}");
+
+        let english = rendered_text(
+            LanguageSetting::En,
+            EncodingStatus {
+                requested: None,
+                used: Some("utf-8"),
+            },
+        );
+        assert!(
+            english.contains("Encoding: UTF-8 · Auto-detected"),
+            "{english}"
+        );
+    }
+
+    /// 后端回报的每一种编码标识都要有显示名（标识与 `zex_app::encoding_slug`
+    /// 的取值一一对应）。
+    #[test]
+    fn every_encoding_slug_has_a_display_name() {
+        use zex_core::encoding::Encoding;
+
+        for (encoding, key) in [
+            (Encoding::Utf8, Key::EncodingUtf8),
+            (Encoding::Gbk, Key::EncodingGbk),
+            (Encoding::Big5, Key::EncodingBig5),
+            (Encoding::ShiftJis, Key::EncodingShiftJis),
+            (Encoding::Cp437, Key::EncodingCp437),
+        ] {
+            let slug = zex_app::encoding_slug(encoding);
+            assert_eq!(
+                encoding_name(LanguageSetting::ZhCn, slug),
+                t(LanguageSetting::ZhCn, key),
+                "{slug}"
+            );
+            assert_eq!(
+                encoding_name(LanguageSetting::En, slug),
+                t(LanguageSetting::En, key),
+                "{slug}"
+            );
+        }
+        assert_eq!(encoding_name(LanguageSetting::ZhCn, "koi8-r"), "koi8-r");
     }
 }
