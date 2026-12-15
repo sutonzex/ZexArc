@@ -21,7 +21,7 @@ use crate::jobs::{
     is_password_error, spawn_worker, Command, EntryOpenMode, EntryOpenRequest, Event, OpenRequest,
 };
 use crate::theme::{apply_theme, palette};
-use crate::ui::breadcrumbs::show_breadcrumbs;
+use crate::ui::breadcrumbs::show_breadcrumb_bar;
 use crate::ui::compress_dialog::{
     error_text, format_extension, format_for_archive, show_compress_dialog, CompressOutcome,
     CompressState,
@@ -1853,20 +1853,11 @@ impl ZexApp {
 
                     if let Some(listing) = &self.listing {
                         let archive_name_for_crumbs = archive_name.as_deref().unwrap_or("archive");
-                        egui::Frame::default()
-                            .inner_margin(egui::Margin::symmetric(12, 0))
-                            .show(ui, |ui| {
-                                ui.set_height(36.0);
-                                ui.horizontal_centered(|ui| {
-                                    if let Some(target) = show_breadcrumbs(
-                                        ui,
-                                        archive_name_for_crumbs,
-                                        &self.current_dir,
-                                    ) {
-                                        navigate = Some(target);
-                                    }
-                                });
-                            });
+                        if let Some(target) =
+                            show_breadcrumb_bar(ui, archive_name_for_crumbs, &self.current_dir)
+                        {
+                            navigate = Some(target);
+                        }
                         ui.separator();
 
                         let visible = crate::ui::file_table::entries_in_dir(
